@@ -341,55 +341,6 @@ The objective of the challenge is achieved.
 
 ---
 
-## 5. Alternative Approach — Using an Exploit Contract
-
-I can also solve the challenge by deploying a separate helper contract.
-
-This approach demonstrates how one contract can use ERC-20 allowances to transfer tokens belonging to another address.
-
-The execution flow is:
-
-1. Deploy the exploit contract.
-2. Approve the exploit contract to spend the player's tokens.
-3. Call the exploit contract's attack function.
-4. The exploit contract calls `transferFrom()` on Naught Coin.
-5. All the player's tokens are transferred to the chosen recipient.
-
-The important allowance relationship becomes:
-
-```solidity
-allowance[player][exploitContract] = INITIAL_SUPPLY;
-```
-
-The exploit contract is now the authorized spender.
-
-The source code is provided in `NaughtCoinExploit.sol`.
-
----
-
-## 6. Why Does the Exploit Work?
-
-The root cause is an incomplete implementation of the intended security restriction.
-
-The developer restricted:
-
-```solidity
-transfer()
-```
-
-But did not restrict:
-
-```solidity
-transferFrom()
-```
-
-These are separate functions with separate execution paths.
-
-Overriding one function does not automatically override or modify the behaviour of other inherited functions.
-
-The ERC-20 implementation of `transferFrom()` can therefore still move tokens when sufficient allowance exists.
-
-### Execution Comparison
 
 | Operation | Time-lock applied? |
 |---|---|
