@@ -60,7 +60,316 @@ contract Switch {
 }
 ```
 
-Just have to flip the switch. Can't be that hard, right?
+
+## 2. Understanding the Contract
+
+Before looking at the calldata vulnerability, let's understand what each variable, modifier and function does.
+
+### A. State Variables
+
+```solidity
+bool public switchOn;
+bytes4 public offSelector = bytes4(keccak256("turnSwitchOff()"));
+```
+
+**1. `switchOn`**
+
+```solidity
+bool public switchOn;
+```
+
+- This is a Boolean state variable.
+- It stores whether the switch is ON or OFF.
+- Its default value is `false`, meaning the switch is initially OFF.
+- Since it is `public`, Solidity automatically creates a getter function to read its value.
+
+**2. `offSelector`**
+
+```solidity
+bytes4 public offSelector = bytes4(keccak256("turnSwitchOff()"));
+```
+
+This variable stores the function selector of `turnSwitchOff()`.
+
+A function selector is the first 4 bytes of the Keccak-256 hash of the function signature.
+
+For this function:
+
+```solidity
+turnSwitchOff()
+```
+
+The selector is:
+
+```text
+0x20606e15
+```
+
+The contract uses this value later to check the calldata inside the `onlyOff` modifier.
+
+### B. Understanding the `onlyThis` Modifier
+
+```solidity
+modifier onlyThis() {
+    require(msg.sender == address(this), "Only the contract can call this");
+    _;
+}
+```
+
+This modifier checks whether the caller is the contract itself.
+
+Let's understand the condition:
+
+```solidity
+msg.sender == address(this)
+```
+
+- `msg.sender` is the address that called the current function.
+- `address(this)` represents the address of the current contract.
+
+The condition requires both addresses to be equal.
+
+If someone directly calls `turnSwitchOn()` or `turnSwitchOff()` from their wallet, the condition fails.
+
+The `_` represents the function body where the modifier is applied. If the condition passes, execution continues to that function.
+
+**Why is this important?**
+
+Later, `flipSwitch()` uses:
+
+```solidity
+address(this).call(_data);
+```
+
+This makes the contract call itself.
+
+During that internal external-call execution, `msg.sender` is the contract's own address. Therefore, the `onlyThis` modifier passes.
+
+### C. Understanding the `onlyOff` Modifier
+
+```solidity
+modifier onlyOff() {
+    bytes32[1] memory selector;
+
+    assembly {
+        calldatacopy(selector, 68, 4)
+    }
+
+    require(selector[0] == offSelector, "Can only call the turnOffSwitch function");
+    _;
+}
+```
+
+This is the modifier containing the vulnerability.
+
+Let's break it down.
+
+**1. Creating a memory variable**
+
+```solidity
+bytes32[1] memory selector;
+```
+
+- `bytes32` represents 32 bytes.
+- `[1]` means it is a fixed-size array containing one element.
+- `memory` means this array exists temporarily during function execution.
+
+We use this variable to store the selector copied from calldata.
+
+**2. Reading calldata using assembly**
+
+```solidity
+assembly {
+    calldatacopy(selector, 68, 4)
+}
+```
+
+This instruction copies 4 bytes from calldata, starting at byte offset 68, into the memory location of `selector`.
+
+The three arguments are:
+
+```solidity
+calldatacopy(destination, sourceOffset, length)
+```
+
+In our case:
+
+| Argument | Value | Meaning |
+|---|---|---|
+| Destination | `selector` | Memory location where data is copied |
+| Source offset | `68` | Starting position in calldata |
+| Length | `4` | Number of bytes to copy |
+
+The modifier assumes that the first 4 bytes of `_data` will always be located at byte 68.
+
+We will use this assumption to construct our exploit.
+
+**3. Checking the selector**
+
+```solidity
+require(selector[0] == offSelector, "Can only call the turnOffSwitch function");
+```
+
+After copying the 4 bytes, the contract compares the copied value with `offSelector`.
+
+Remember:
+
+```text
+offSelector = 0x20606e15
+```
+
+If the values match, the condition passes.
+
+Otherwise, the transaction reverts with:
+
+```text
+Can only call the turnOffSwitch function
+```
+
+The important weakness is that this modifier reads from a fixed calldata position instead of checking the actual decoded `_data` parameter.
+
+### D. Understanding `flipSwitch()`
+
+```solidity
+function flipSwitch(bytes memory _data) public onlyOff {
+    (bool success,) = address(this).call(_data);
+    require(success, "call failed :(");
+}
+```
+
+This is the main function we need to exploit.
+
+**1. Function parameter**
+
+```solidity
+bytes memory _data
+```
+
+The function accepts a dynamic `bytes` parameter.
+
+It contains the calldata that will eventually be used to make another call to the contract.
+
+**2. Applying the modifier**
+
+```solidity
+public onlyOff
+```
+
+Before executing the function body, Solidity executes the `onlyOff` modifier.
+
+Therefore, the selector check must pass before the contract can execute the next statement.
+
+**3. Making a call to itself**
+
+```solidity
+(bool success,) = address(this).call(_data);
+```
+
+Let's understand each part:
+
+- `address(this)` gets the address of the current contract.
+- `.call(_data)` makes a low-level external call to that same contract using the supplied bytes.
+- `success` stores whether the call succeeded.
+- The second return value contains the returned data, but we ignore it using the empty tuple position.
+
+This is where the exploit becomes possible.
+
+The modifier checks the selector at byte 68, but the actual `_data` passed to `.call()` is decoded using the ABI offset.
+
+We will manipulate that offset so that the modifier sees `turnSwitchOff()`, while the actual call executes `turnSwitchOn()`.
+
+**4. Checking whether the call succeeded**
+
+```solidity
+require(success, "call failed :(");
+```
+
+If the self-call fails, the transaction reverts.
+
+Otherwise, execution continues successfully.
+
+### E. Understanding `turnSwitchOn()`
+
+```solidity
+function turnSwitchOn() public onlyThis {
+    switchOn = true;
+}
+```
+
+This function changes the state variable `switchOn` to `true`.
+
+However, it has the `onlyThis` modifier, which means it cannot be called directly from an external wallet.
+
+The contract itself must call this function.
+
+Our exploit uses the self-call inside `flipSwitch()` to satisfy this requirement.
+
+### F. Understanding `turnSwitchOff()`
+
+```solidity
+function turnSwitchOff() public onlyThis {
+    switchOn = false;
+}
+```
+
+This function changes `switchOn` back to `false`.
+
+Just like `turnSwitchOn()`, it uses the `onlyThis` modifier.
+
+The `offSelector` variable and the `onlyOff` modifier are designed to ensure that the selector being checked corresponds to this function.
+
+However, the modifier only checks a hardcoded position in calldata. It does not verify which function is actually being called through `_data`.
+
+That difference is what we exploit.
+
+### G. Overall Contract Execution Flow
+
+Let's put everything together:
+
+```text
+External caller
+      |
+      v
+flipSwitch(_data)
+      |
+      v
+  onlyOff modifier
+      |
+      v
+Reads 4 bytes from calldata at offset 68
+      |
+      v
+Compares with offSelector
+      |
+      v
+If check passes
+      |
+      v
+address(this).call(_data)
+      |
+      v
+Contract calls itself
+      |
+      v
+turnSwitchOn()
+      |
+      v
+  onlyThis modifier
+      |
+      v
+msg.sender == address(this)
+      |
+      v
+Condition passes
+      |
+      v
+switchOn = true
+```
+
+**The main weakness:** The contract uses a hardcoded calldata offset to validate the selector, while Solidity uses the ABI-encoded offset to decode the actual dynamic parameter.
+
+We can manipulate these two reading locations to make the validation and execution behave differently.
+
 
 ### Things that might help
 
